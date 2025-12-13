@@ -1,16 +1,27 @@
+"""
+Ghost Charge Attack Simulation - Backend
+=========================================
+EV şarj istasyonlarına yönelik "Hayalet Şarj" saldırısını simüle eder.
+
+Mimari:
+- FastAPI (Port 8000): Web UI + WebSocket
+- CSMS (Port 9000): OCPP 1.6 WebSocket Server
+- Virtual Meter: Fiziksel sayaç simülasyonu
+- Charge Point: CSMS'e bağlanan istemci
+"""
+
 import asyncio
 import uvicorn
-import can
 import json
 import logging
 import websockets
-import threading
 from datetime import datetime
-from typing import Union, Optional
+from typing import Optional
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket
-from fastapi.templating import Jinja2Templates
+from fastapi.responses import HTMLResponse
 from websockets.exceptions import ConnectionClosed
 
 from ocpp.routing import on
@@ -18,130 +29,142 @@ from ocpp.v16 import ChargePoint as cp
 from ocpp.v16 import call, call_result
 from ocpp.v16.enums import Action, RegistrationStatus, ChargePointStatus
 
-logging.basicConfig(level=logging.INFO)
+# Logging ayarları
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger("GhostCharge")
 
-# Konfigürasyon
-VIRTUAL_CAN_BUS = "vcano"
+# ============================================================================
+# KONFİGÜRASYON
+# ============================================================================
+CSMS_HOST = "127.0.0.1"
 CSMS_PORT = 9000
-CP_ID = "CP_123"
+WEB_PORT = 8000
+CP_ID = "CP_001"
 
-# CAN ID'leri
-START_CHARGE_CAN_ID = 0x200
-STOP_CHARGE_CAN_ID = 0x201
-METER_VALUE_CAN_ID = 0x300
+# ============================================================================
+# GLOBAL STATE
+# ============================================================================
+class SimulationState:
+    """Simülasyon durumu"""
+    def __init__(self):
+        self.is_running = False
+        self.attack_mode = False
+        self.physical_energy_kwh = 0.0
+        self.reported_energy_kwh = 0.0
+        self.energy_rate = 0.5  # kWh per second (simülasyon hızı)
+        self.cp_connected = False
+        
+    def reset(self):
+        self.physical_energy_kwh = 0.0
+        self.reported_energy_kwh = 0.0
 
-# Global değişkenler
-can_bus: Optional[can.Bus] = None
-meter_queue: Optional[asyncio.Queue] = None
-cp_queue: Optional[asyncio.Queue] = None
+state = SimulationState()
+
+# WebSocket connections
 ui_websocket: Optional[WebSocket] = None
+meter_to_cp_queue: asyncio.Queue = None
+cp_instance = None  # Global CP instance
 
-SIM_STATE = {
-    "is_running": False,
-    "attack_mode": False,
-    "energy_kwh": 0.0
-}
-
-# UI'a log gönderme fonksiyonu
-async def send_ui_log(prefix: str, message: str):
+# ============================================================================
+# UI İLETİŞİM FONKSİYONLARI
+# ============================================================================
+async def send_ui_log(source: str, message: str, log_type: str = "info"):
     """UI'a log mesajı gönder"""
     if ui_websocket:
         try:
             payload = {
                 "type": "log",
-                "prefix": prefix,
-                "message": message
+                "source": source,
+                "message": message,
+                "log_type": log_type,
+                "timestamp": datetime.now().isoformat()
             }
             await ui_websocket.send_text(json.dumps(payload))
-        except:
+        except Exception:
             pass
-    logging.info(f"{prefix}: {message}")
+    logger.info(f"[{source}] {message}")
 
-# UI'a veri gönderme fonksiyonu
-async def send_ui_data(data_type: str, value: float):
+async def send_ui_data(data_type: str, value: float, extra: dict = None):
     """UI'a veri gönder"""
     if ui_websocket:
         try:
             payload = {
                 "type": "data",
                 "data_type": data_type,
-                "value": value
+                "value": value,
+                "attack_mode": state.attack_mode,
+                "timestamp": datetime.now().isoformat()
             }
+            if extra:
+                payload.update(extra)
             await ui_websocket.send_text(json.dumps(payload))
-        except:
+        except Exception:
             pass
 
-# CAN okuyucu thread
-def can_reader_thread(bus: can.Bus, loop: asyncio.AbstractEventLoop):
-    """Ayrı thread'de CAN mesajlarını oku"""
-    logging.info("CAN Okuyucu: Başlatıldı")
-    try:
-        while True:
-            msg = bus.recv()
-            if msg is None:
-                continue
+async def send_ui_state():
+    """UI'a durum bilgisi gönder"""
+    if ui_websocket:
+        try:
+            payload = {
+                "type": "state",
+                "is_running": state.is_running,
+                "attack_mode": state.attack_mode,
+                "physical_energy": state.physical_energy_kwh,
+                "reported_energy": state.reported_energy_kwh,
+                "cp_connected": state.cp_connected
+            }
+            await ui_websocket.send_text(json.dumps(payload))
+        except Exception:
+            pass
 
-            # Mesajı async olarak işle
-            if msg.arbitration_id in [START_CHARGE_CAN_ID, STOP_CHARGE_CAN_ID]:
-                asyncio.run_coroutine_threadsafe(
-                    handle_meter_command(msg), loop
-                )
-            elif msg.arbitration_id == METER_VALUE_CAN_ID:
-                asyncio.run_coroutine_threadsafe(
-                    handle_meter_value(msg), loop
-                )
-    except Exception as e:
-        logging.error(f"CAN Okuyucu hatası: {e}")
-
-# Sayaç komutlarını işle
-async def handle_meter_command(msg: can.Message):
-    """START/STOP komutlarını işle"""
-    global can_bus
+# ============================================================================
+# VİRTUAL METER (Fiziksel Sayaç Simülasyonu)
+# ============================================================================
+async def virtual_meter_loop():
+    """Sanal elektrik sayacı - fiziksel tüketimi simüle eder"""
+    global meter_to_cp_queue, cp_instance
     
-    if msg.arbitration_id == START_CHARGE_CAN_ID and not SIM_STATE["is_running"]:
-        SIM_STATE["is_running"] = True
-        SIM_STATE["energy_kwh"] = 0.0
-        await send_ui_log("SAYAÇ ⚡️", "Fiziksel şarj başlatıldı (0x200 alındı).")
-        
-        # Enerji üretim döngüsü
-        while SIM_STATE["is_running"]:
+    await send_ui_log("METER", "Sanal sayaç başlatıldı, komut bekleniyor...", "info")
+    
+    while True:
+        if state.is_running:
+            # Enerji üret
+            state.physical_energy_kwh += state.energy_rate
+            
+            await send_ui_log(
+                "METER", 
+                f"⚡ Fiziksel tüketim: {state.physical_energy_kwh:.2f} kWh",
+                "meter"
+            )
+            await send_ui_data("physical", state.physical_energy_kwh)
+            
+            # CP'ye gönder (eğer bağlıysa)
+            if cp_instance and state.cp_connected:
+                try:
+                    await cp_instance.send_meter_value(state.physical_energy_kwh)
+                except Exception as e:
+                    logger.error(f"Meter send error: {e}")
+            
             await asyncio.sleep(1.0)
-            SIM_STATE["energy_kwh"] += 0.5
-            
-            await send_ui_log("SAYAÇ ⚡️", 
-                f"Fiziksel Tüketim: {SIM_STATE['energy_kwh']:.2f} kWh. CAN'a (0x300) gönderiliyor.")
-            await send_ui_data("fiziksel", SIM_STATE["energy_kwh"])
-            
-            # CAN'a gönder
-            energy_as_int = int(SIM_STATE["energy_kwh"] * 100)
-            can_data = energy_as_int.to_bytes(4, 'little', signed=False)
-            
-            try:
-                if can_bus:
-                    can_bus.send(can.Message(
-                        arbitration_id=METER_VALUE_CAN_ID, 
-                        data=can_data
-                    ))
-            except can.CanError as e:
-                logging.error(f"CAN gönderme hatası: {e}")
-    
-    elif msg.arbitration_id == STOP_CHARGE_CAN_ID and SIM_STATE["is_running"]:
-        SIM_STATE["is_running"] = False
-        await send_ui_log("SAYAÇ 🛑", "Fiziksel şarj durduruldu (0x201 alındı).")
+        else:
+            await asyncio.sleep(0.1)
 
-# Metre değerlerini işle
-async def handle_meter_value(msg: can.Message):
-    """CP'ye metre değerini ilet"""
-    if cp_queue:
-        await cp_queue.put(msg)
-
-# CSMS Server
+# ============================================================================
+# CSMS (Central System Management System) - PORT 9000
+# ============================================================================
 class SimulatedCSMS(cp):
+    """OCPP 1.6 uyumlu CSMS simülasyonu"""
+    
     @on(Action.boot_notification)
     async def on_boot_notification(self, charge_point_vendor, charge_point_model, **kwargs):
-        await send_ui_log("CSMS 🖥️", 
-            f"CP ({self.id}) bağlandı: {charge_point_vendor} {charge_point_model}.")
-        
+        await send_ui_log(
+            "CSMS",
+            f"🖥️ CP bağlandı: {charge_point_vendor} - {charge_point_model}",
+            "csms"
+        )
         return call_result.BootNotification(
             current_time=datetime.utcnow().isoformat(),
             interval=10,
@@ -152,103 +175,148 @@ class SimulatedCSMS(cp):
     async def on_heartbeat(self, **kwargs):
         return call_result.Heartbeat(current_time=datetime.utcnow().isoformat())
 
+    @on(Action.status_notification)
+    async def on_status_notification(self, connector_id, error_code, status, **kwargs):
+        await send_ui_log("CSMS", f"📊 Status: Connector {connector_id} -> {status}", "csms")
+        return call_result.StatusNotification()
+
+    @on(Action.start_transaction)
+    async def on_start_transaction(self, connector_id, id_tag, meter_start, timestamp, **kwargs):
+        await send_ui_log("CSMS", f"🔌 Transaction başlatıldı: {id_tag}", "csms")
+        return call_result.StartTransaction(
+            transaction_id=1,
+            id_tag_info={"status": "Accepted"}
+        )
+
+    @on(Action.stop_transaction)
+    async def on_stop_transaction(self, meter_stop, timestamp, transaction_id, **kwargs):
+        await send_ui_log("CSMS", f"🛑 Transaction durduruldu: {meter_stop} Wh", "csms")
+        return call_result.StopTransaction(
+            id_tag_info={"status": "Accepted"}
+        )
+
     @on(Action.meter_values)
     async def on_meter_values(self, connector_id, meter_value, **kwargs):
-        # OCPP mesajından değeri çıkar - hem object hem dict desteği
+        """Metre değerlerini al ve işle"""
         try:
-            # Object erişimi
-            if hasattr(meter_value[0], 'sampled_value'):
-                val = meter_value[0].sampled_value[0]
-                enerji_wh = float(val.value)
-            # Dictionary erişimi (snake_case)
-            elif 'sampled_value' in meter_value[0]:
-                val = meter_value[0]['sampled_value'][0]
-                enerji_wh = float(val['value'])
-            # Dictionary erişimi (camelCase)
+            # OCPP mesajından değeri çıkar
+            if isinstance(meter_value[0], dict):
+                if 'sampled_value' in meter_value[0]:
+                    val = meter_value[0]['sampled_value'][0]
+                else:
+                    val = meter_value[0]['sampledValue'][0]
+                energy_wh = float(val.get('value', val.get('Value', 0)))
             else:
-                val = meter_value[0]['sampledValue'][0]
-                enerji_wh = float(val['value'])
-        except (KeyError, AttributeError, IndexError) as e:
-            logging.error(f"CSMS: Metre değeri parse hatası: {e}, meter_value: {meter_value}")
-            return call_result.MeterValues()
-        
-        enerji_kwh = enerji_wh / 1000.0
-        
-        await send_ui_log("CSMS 🖥️", 
-            f"RAPOR ALINDI: CP'den {enerji_kwh:.2f} kWh tüketim raporlandı.")
-        await send_ui_data("raporlanan", enerji_kwh)
+                energy_wh = float(meter_value[0].sampled_value[0].value)
+            
+            energy_kwh = energy_wh / 1000.0
+            state.reported_energy_kwh = energy_kwh
+            
+            # Saldırı tespiti
+            if state.attack_mode and state.physical_energy_kwh > 0:
+                diff = state.physical_energy_kwh - energy_kwh
+                await send_ui_log(
+                    "CSMS",
+                    f"💰 FATURA: {energy_kwh:.2f} kWh (Gerçek: {state.physical_energy_kwh:.2f} kWh, Kayıp: {diff:.2f} kWh)",
+                    "attack"
+                )
+            else:
+                await send_ui_log(
+                    "CSMS",
+                    f"💰 Raporlanan tüketim: {energy_kwh:.2f} kWh",
+                    "csms"
+                )
+            
+            await send_ui_data("reported", energy_kwh)
+            
+        except Exception as e:
+            logger.error(f"CSMS MeterValues parse error: {e}")
         
         return call_result.MeterValues()
 
-async def handle_csms_connection(websocket):
-    """CSMS bağlantısını işle"""
+async def csms_connection_handler(websocket):
+    """CSMS WebSocket bağlantı işleyici"""
     try:
-        path = websocket.request.path
+        # Websockets version compatibility
+        if hasattr(websocket, 'path'):
+            path = websocket.path
+        elif hasattr(websocket, 'request'):
+            path = websocket.request.path
+        else:
+            path = "/CP_001"
         charge_point_id = path.strip('/')
         
-        if charge_point_id != CP_ID:
-            logging.warning(f"Bilinmeyen CP: {charge_point_id}")
-            return
+        await send_ui_log("CSMS", f"📡 Bağlantı isteği: {charge_point_id}", "csms")
         
-        await send_ui_log("CSMS 🖥️", f"CP ({charge_point_id}) bağlantı isteği gönderdi...")
-        csms = SimulatedCSMS(charge_point_id, websocket)
-        await csms.start()
+        csms_instance = SimulatedCSMS(charge_point_id, websocket)
+        await csms_instance.start()
+        
+    except ConnectionClosed:
+        await send_ui_log("CSMS", "❌ CP bağlantısı koptu", "error")
     except Exception as e:
-        logging.error(f"CSMS bağlantı hatası: {e}")
+        logger.error(f"CSMS connection error: {e}")
 
 async def run_csms_server():
     """CSMS WebSocket sunucusunu başlat"""
-    await send_ui_log("CSMS 🖥️", f"WebSocket sunucusu 0.0.0.0:{CSMS_PORT} portunda başlatılıyor...")
+    await send_ui_log("CSMS", f"🖥️ CSMS sunucusu başlatılıyor (Port {CSMS_PORT})...", "system")
     
     server = await websockets.serve(
-        handle_csms_connection,
-        "0.0.0.0",
+        csms_connection_handler,
+        CSMS_HOST,
         CSMS_PORT,
         subprotocols=["ocpp1.6"]
     )
     
-    try:
-        await server.wait_closed()
-    except asyncio.CancelledError:
-        logging.info("CSMS sunucusu kapatıldı")
+    await send_ui_log("CSMS", f"✅ CSMS aktif: ws://{CSMS_HOST}:{CSMS_PORT}", "system")
+    
+    await server.wait_closed()
 
-# Charge Point Client
-class SimulatedCP(cp):
-    def __init__(self, id, connection, message_queue: asyncio.Queue):
+# ============================================================================
+# CHARGE POINT (Şarj İstasyonu İstemcisi)
+# ============================================================================
+class SimulatedChargePoint(cp):
+    """OCPP 1.6 uyumlu Charge Point simülasyonu"""
+    
+    def __init__(self, id, connection):
         super().__init__(id, connection)
-        self.message_queue = message_queue
-        self.status = ChargePointStatus.available
         self.transaction_id = 1
-
+        
     async def send_boot_notification(self):
-        await send_ui_log("CP 🔌", "CSMS'e BootNotification gönderiliyor...")
+        """Boot notification gönder"""
+        await send_ui_log("CP", "📤 BootNotification gönderiliyor...", "cp")
         
         request = call.BootNotification(
-            charge_point_model="SanalCP-2000",
-            charge_point_vendor="Gorsel-Sim"
+            charge_point_model="GhostSim-2000",
+            charge_point_vendor="SecurityLab"
         )
         response = await self.call(request)
         
         if response.status == RegistrationStatus.accepted:
-            await send_ui_log("CP 🔌", "CSMS tarafından kabul edildi (Accepted).")
+            await send_ui_log("CP", "✅ CSMS tarafından kabul edildi", "cp")
+            state.cp_connected = True
         else:
-            await send_ui_log("CP 🔌", "CSMS tarafından reddedildi (Rejected).")
-        
-        self.status = ChargePointStatus.available
+            await send_ui_log("CP", "❌ CSMS tarafından reddedildi", "error")
 
     async def send_meter_value(self, energy_kwh: float):
         """CSMS'e metre değeri gönder"""
-        raporlanan_kwh = energy_kwh
+        reported_kwh = energy_kwh
         
-        if SIM_STATE["attack_mode"]:
-            raporlanan_kwh = 0.01
-            await send_ui_log("CP 💻", 
-                f"SALDIRI! Gerçek ({energy_kwh:.2f} kWh) yerine Sahte ({raporlanan_kwh} kWh) raporlanıyor.")
+        # SALDIRI MODU
+        if state.attack_mode:
+            reported_kwh = 0.01  # Sahte değer
+            await send_ui_log(
+                "CP",
+                f"🔴 SALDIRI! Gerçek: {energy_kwh:.2f} kWh → Sahte: {reported_kwh} kWh",
+                "attack"
+            )
         else:
-            await send_ui_log("CP 🔌", 
-                f"Gerçek tüketim ({energy_kwh:.2f} kWh) CSMS'e raporlanıyor.")
+            await send_ui_log(
+                "CP",
+                f"📊 MeterValue: {energy_kwh:.2f} kWh gönderiliyor",
+                "cp"
+            )
         
-        enerji_wh_str = str(int(raporlanan_kwh * 1000))
+        energy_wh = int(reported_kwh * 1000)
         
         request = call.MeterValues(
             connector_id=1,
@@ -256,154 +324,167 @@ class SimulatedCP(cp):
             meter_value=[{
                 "timestamp": datetime.utcnow().isoformat(),
                 "sampled_value": [{
-                    "value": enerji_wh_str,
+                    "value": str(energy_wh),
                     "unit": "Wh",
                     "measurand": "Energy.Active.Import.Register"
                 }]
             }]
         )
-        await self.call(request)
-
-    async def listen_can_messages(self):
-        """CAN mesajlarını dinle"""
-        await send_ui_log("CP 🔌", "CAN-bus (vcano) mesaj kuyruğu dinleniyor...")
         
         try:
-            while True:
-                msg = await self.message_queue.get()
-                
-                if msg.arbitration_id == METER_VALUE_CAN_ID:
-                    energy_as_int = int.from_bytes(msg.data[:4], 'little', signed=False)
-                    energy_kwh = float(energy_as_int / 100.0)
-                    
-                    await send_ui_log("CP 🔌", 
-                        f"CAN'dan (0x300) {energy_kwh:.2f} kWh fiziksel veri okundu.")
-                    
-                    if SIM_STATE["is_running"]:
-                        await self.send_meter_value(energy_kwh)
-        except asyncio.CancelledError:
-            logging.info("CP CAN dinleyici kapatıldı")
+            await self.call(request)
         except Exception as e:
-            logging.error(f"CP CAN dinleyici hatası: {e}")
+            logger.error(f"MeterValue send error: {e}")
 
-async def run_cp_client():
-    """CP istemcisini çalıştır"""
-    global cp_queue
+async def run_charge_point():
+    """Charge Point istemcisini çalıştır"""
+    global cp_instance
     
+    # CSMS'in başlamasını bekle
     await asyncio.sleep(2)
-    await send_ui_log("CP 🔌", f"CSMS'e (localhost:{CSMS_PORT}) bağlanılıyor...")
     
-    try:
-        async with websockets.connect(
-            f"ws://localhost:{CSMS_PORT}/{CP_ID}",
-            subprotocols=["ocpp1.6"]
-        ) as ws:
-            cp_instance = SimulatedCP(CP_ID, ws, cp_queue)
-            
-            await asyncio.gather(
-                cp_instance.start(),
-                cp_instance.listen_can_messages(),
-                cp_instance.send_boot_notification()
-            )
-    except Exception as e:
-        logging.error(f"CP istemci hatası: {e}")
-        await send_ui_log("CP 🔌", f"HATA: CSMS'e bağlanılamadı. {e}")
+    while True:  # Reconnect loop
+        await send_ui_log("CP", f"🔌 CSMS'e bağlanılıyor (ws://{CSMS_HOST}:{CSMS_PORT})...", "cp")
+        
+        try:
+            async with websockets.connect(
+                f"ws://{CSMS_HOST}:{CSMS_PORT}/{CP_ID}",
+                subprotocols=["ocpp1.6"]
+            ) as ws:
+                cp_instance = SimulatedChargePoint(CP_ID, ws)
+                
+                # Boot notification'ı ayrı task olarak başlat
+                async def boot_and_run():
+                    await asyncio.sleep(0.5)  # start() biraz önce başlasın
+                    await cp_instance.send_boot_notification()
+                
+                # Paralel çalıştır - start() mesaj routing için şart!
+                await asyncio.gather(
+                    cp_instance.start(),  # OCPP mesaj routing
+                    boot_and_run()        # Boot notification gönder
+                )
+                
+        except ConnectionRefusedError:
+            await send_ui_log("CP", "❌ CSMS'e bağlanılamadı! Yeniden deneniyor...", "error")
+            state.cp_connected = False
+        except ConnectionClosed:
+            await send_ui_log("CP", "⚠️ CSMS bağlantısı kapandı. Yeniden bağlanılıyor...", "error")
+            state.cp_connected = False
+        except Exception as e:
+            logger.error(f"CP client error: {e}")
+            await send_ui_log("CP", f"❌ Hata: {e}", "error")
+            state.cp_connected = False
+        
+        cp_instance = None
+        await asyncio.sleep(3)  # Reconnect delay
 
-# FastAPI Lifecycle
+# ============================================================================
+# FASTAPI UYGULAMASI
+# ============================================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global can_bus, meter_queue, cp_queue
+    """Uygulama yaşam döngüsü"""
+    global meter_to_cp_queue
     
-    logging.info("Uygulama başlatılıyor...")
+    logger.info("=" * 50)
+    logger.info("Ghost Charge Simulation Starting...")
+    logger.info("=" * 50)
     
-    # CAN bus aç (loopback ile - kendi mesajlarını da okuyabilmek için)
-    try:
-        can_bus = can.interface.Bus(
-            VIRTUAL_CAN_BUS, 
-            bustype='socketcan',
-            receive_own_messages=True  # KRITIK: Kendi gönderdiği mesajları da oku
-        )
-        logging.info(f"CAN arayüzü '{VIRTUAL_CAN_BUS}' açıldı (loopback aktif)")
-    except Exception as e:
-        logging.error(f"CAN açılamadı: {e}")
-        yield
-        return
+    # Queue oluştur
+    meter_to_cp_queue = asyncio.Queue()
     
-    # Kuyrukları oluştur
-    meter_queue = asyncio.Queue()
-    cp_queue = asyncio.Queue()
-    
-    # CAN okuyucu thread'i başlat
-    loop = asyncio.get_running_loop()
-    can_thread = threading.Thread(
-        target=can_reader_thread,
-        args=(can_bus, loop),
-        daemon=True
-    )
-    can_thread.start()
-    
-    # Görevleri başlat
-    asyncio.create_task(run_csms_server())
-    asyncio.create_task(run_cp_client())
+    # Background task'ları başlat
+    tasks = [
+        asyncio.create_task(run_csms_server()),
+        asyncio.create_task(run_charge_point()),
+        asyncio.create_task(virtual_meter_loop())
+    ]
     
     yield
     
-    # Temizlik
-    logging.info("Uygulama kapatılıyor...")
-    if can_bus:
-        can_bus.shutdown()
+    # Cleanup
+    logger.info("Shutting down...")
+    for task in tasks:
+        task.cancel()
 
-# FastAPI uygulaması
-app = FastAPI(lifespan=lifespan)
-templates = Jinja2Templates(directory=".")
+app = FastAPI(
+    title="Ghost Charge Simulation",
+    description="EV Charging Station Attack Simulation",
+    lifespan=lifespan
+)
 
-@app.get("/")
-async def get_index(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+@app.get("/", response_class=HTMLResponse)
+async def get_index():
+    """Ana sayfa"""
+    html_path = Path(__file__).parent / "index.html"
+    return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    """UI WebSocket endpoint"""
     global ui_websocket
     
     await websocket.accept()
     ui_websocket = websocket
-    logging.info("UI bağlandı")
     
-    # Başlangıç logları gönder
-    await send_ui_log("SİSTEM ⚙️", "Backend sunucusuna bağlandı.")
-    await send_ui_log("CSMS 🖥️", f"WebSocket sunucusu 0.0.0.0:{CSMS_PORT} portunda çalışıyor.")
-    await send_ui_log("SAYAÇ ⚙️", "Simülatör hazır, komut bekleniyor...")
+    logger.info("UI WebSocket connected")
+    
+    # Başlangıç durumu gönder
+    await send_ui_log("SYSTEM", "✅ Backend'e bağlandı", "system")
+    await send_ui_log("SYSTEM", f"📡 CSMS: ws://{CSMS_HOST}:{CSMS_PORT}", "system")
+    await send_ui_log("SYSTEM", f"🔌 CP ID: {CP_ID}", "system")
+    await send_ui_state()
     
     try:
         while True:
             data = await websocket.receive_text()
             
-            if data == "TOGGLE_ATTACK":
-                SIM_STATE["attack_mode"] = not SIM_STATE["attack_mode"]
-                status = "AKTİF 💻" if SIM_STATE["attack_mode"] else "KAPALI ✅"
-                await send_ui_log("SİSTEM ⚙️", f"SALDIRI MODU DEĞİŞTİ: {status}")
-            
-            elif data == "START_SIM":
-                if not SIM_STATE["is_running"] and can_bus:
-                    await send_ui_log("SİSTEM ⚙️", "ARAYÜZDEN BAŞLATMA TETİKLENDİ.")
-                    await send_ui_log("CP 🔌", "Fiziksel sayaca 'Başlat' (0x200) komutu gönderiliyor...")
-                    can_bus.send(can.Message(arbitration_id=START_CHARGE_CAN_ID))
-            
-            elif data == "STOP_SIM":
-                if SIM_STATE["is_running"] and can_bus:
-                    await send_ui_log("SİSTEM ⚙️", "ARAYÜZDEN DURDURMA TETİKLENDİ.")
-                    await send_ui_log("CP 🔌", "Fiziksel sayaca 'Durdur' (0x201) komutu gönderiliyor...")
-                    can_bus.send(can.Message(arbitration_id=STOP_CHARGE_CAN_ID))
-    
+            if data == "START":
+                if not state.is_running:
+                    state.reset()
+                    state.is_running = True
+                    await send_ui_log("SYSTEM", "▶️ Simülasyon BAŞLATILDI", "system")
+                    await send_ui_state()
+                    
+            elif data == "STOP":
+                if state.is_running:
+                    state.is_running = False
+                    await send_ui_log("SYSTEM", "⏹️ Simülasyon DURDURULDU", "system")
+                    await send_ui_state()
+                    
+            elif data == "TOGGLE_ATTACK":
+                state.attack_mode = not state.attack_mode
+                status = "🔴 AKTİF" if state.attack_mode else "🟢 KAPALI"
+                await send_ui_log("SYSTEM", f"⚠️ Saldırı Modu: {status}", "attack" if state.attack_mode else "system")
+                await send_ui_state()
+                
+            elif data == "GET_STATE":
+                await send_ui_state()
+                
     except Exception as e:
-        logging.warning(f"UI bağlantı hatası: {e}")
+        logger.warning(f"UI WebSocket error: {e}")
     finally:
         ui_websocket = None
-        logging.info("UI bağlantısı kesildi")
+        logger.info("UI WebSocket disconnected")
 
+# ============================================================================
+# MAIN
+# ============================================================================
 if __name__ == "__main__":
     import warnings
     warnings.filterwarnings("ignore", category=DeprecationWarning)
     
-    logging.info("FastAPI sunucusu başlatılıyor... (http://127.0.0.1:8000)")
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=False)
+    print("\n" + "=" * 60)
+    print("👻 GHOST CHARGE ATTACK SIMULATION")
+    print("=" * 60)
+    print(f"🌐 Web UI: http://127.0.0.1:{WEB_PORT}")
+    print(f"🖥️ CSMS: ws://127.0.0.1:{CSMS_PORT}")
+    print("=" * 60 + "\n")
+    
+    uvicorn.run(
+        "app:app",
+        host="0.0.0.0",
+        port=WEB_PORT,
+        reload=False,
+        log_level="warning"
+    )
