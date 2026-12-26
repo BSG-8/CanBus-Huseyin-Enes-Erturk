@@ -1,124 +1,59 @@
-# ⚙️ CAN Bus Anomali Tespiti ve Simülasyon Projesi
+# EV Charging Security — Ghost Charge Simulation (OCPP 1.6 & CAN Bus)
 
-Bu proje, **CAN (Controller Area Network)** veri yolundaki trafik akışını analiz ederek **anomali tespiti** yapmayı ve çeşitli **saldırı / anomali senaryolarını simüle etmeyi** amaçlar. 🚗💻
-Amaç; araç içi veya endüstriyel CAN ağlarında gözlemlenebilecek olağan dışı davranışları otomatik olarak tespit edebilmek, örnek saldırı senaryolarını yeniden üretebilmek ve savunma/analiz için görsel çıktı ve raporlar üretmektir.
+A simulation and telemetry visualization project developed as part of a team study on security vulnerabilities in electric vehicle (EV) charging stations communicating over OCPP 1.6 and CAN Bus.
 
----
+## Project Overview
 
-## 🎯 Kısa Özet
+In a "Ghost Charge" attack, energy metering data reported between the charging unit and the Central System Management System (CSMS) is manipulated so actual delivered energy diverges from billed measurements. This repository contains the scenario documentation (`Anomaly Scenarios/`) and an interactive local simulation (`Simulations/ghost-charge-simulation/`) built to observe normal vs. tampered charging sessions in real time.
 
-**Projenin temel amacı:**
+## Features
 
-* 📊 CAN verileri üzerinde anomali tespiti için veri hazırlama, modelleme ve kural-tabanlı tespit yöntemleri geliştirmek.
-* 🔄 Gerçekçi simülasyonlarla farklı saldırı/anomali senaryolarını yeniden oluşturmak (ör. sahte mesaj gönderme, tekrar gönderim/flood, ID çakışması vb.).
-* 🧠 Simülasyon çıktıları (görseller, videolar, loglar) ile analiz ve dokümantasyon sağlamak.
+- Local OCPP 1.6 WebSocket CSMS server (`ws://127.0.0.1:9000`) and simulated Charge Point (`CP_001`)
+- Virtual meter tracking real power delivery alongside manipulated values when attack mode is toggled
+- Real-time browser dashboard (`http://127.0.0.1:8000`) showing live telemetry graphs and event logs over WebSockets
+- Controls to start, stop, and toggle attack mode mid-session
+- Captured normal and under-attack screenshots, recordings, and the scenario PDF report
 
-Kullanılan başlıca teknolojiler: **Python**, veri işleme için **Pandas**, ağ analizi için **Scapy**, görselleştirme için **Matplotlib / Plotly**, sonuç raporları için **HTML / CSS**.
+## Technologies
 
----
+- **Python 3** (`asyncio`, `logging`)
+- **FastAPI** & **Uvicorn** (Web UI server & WebSocket telemetry feed)
+- **ocpp** (OCPP 1.6 protocol routing and message payloads) & **websockets**
+- **HTML / JavaScript** (`index.html` real-time visualization client)
 
-## 🗂️ Proje Yapısı
+## Architecture
 
-```
-.
-├── Anomaly Scenarios/                # Anomali senaryolarına ait veri setleri ve belgeler
-│   ├── ghost-charge-simulation/     # Ghost charge senaryosuna ait veriler
-│   └── <diger-senaryo>/             # Diğer senaryoların dizinleri
-├── Simulations/                      # Simülasyon kodları ve çıktıları
-│   ├── ghost-charge-simulation/
-│   │   ├── main.py
-│   │   ├── config.yaml
-│   │   ├── photos/
-│   │   └── videos/
-│   └── <diger-simülasyon>/
-├── requirements.txt
-└── README.md
-```
+- `Simulations/ghost-charge-simulation/app.py`: Runs both the OCPP 1.6 CSMS server (port `9000`), the simulated Charge Point + Virtual Meter, and the FastAPI web/WebSocket server (port `8000`).
+- `Simulations/ghost-charge-simulation/index.html`: Browser dashboard subscribing to WebSocket state and log updates.
+- `Anomaly Scenarios/Senaryo 1_ _Hayalet Şarj_ ile Enerji Hırsızlığı.pdf`: Scenario analysis, threat mechanics, and mitigation notes.
 
----
-
-## 🚨 Anomali Senaryoları (Özet)
-
-### 1. ⚡ Ghost Charge Simülasyonu
-
-**Açıklama:** Bu senaryoda ağa sahte **şarj** mesajları (örneğin batarya/şarj yönetim sistemine ait CAN ID'leri taklit eden paketler) gönderilir. Amaç, ilgili alıcıların bu sahte mesajlara nasıl tepki verdiğini (örneğin yanlış durum güncellemesi, alarm üretimi, tüketim anomalileri) gözlemlemektir.
-**Hedef:** Sahte mesajların sistem üzerinde yarattığı etkileri ve tespit edilme olasılıklarını incelemek.
-
-📸 **Simülasyon Fotoğrafları:**
-
-![Ghost Charge 1](https://github.com/BSG-8/CanBus-Huseyin-Enes-Erturk/blob/main/Simulations/ghost-charge-simulation/photos/normal_graphic.png)
-![Ghost Charge 2](https://github.com/BSG-8/CanBus-Huseyin-Enes-Erturk/blob/main/Simulations/ghost-charge-simulation/photos/normal_logs.png)
-![Ghost Charge 3](https://github.com/BSG-8/CanBus-Huseyin-Enes-Erturk/blob/main/Simulations/ghost-charge-simulation/photos/with_attack_graphics.png)
-![Ghost Charge 4](https://github.com/BSG-8/CanBus-Huseyin-Enes-Erturk/blob/main/Simulations/ghost-charge-simulation/photos/with_attack_graphics_1.png)
-![Ghost Charge 5](https://github.com/BSG-8/CanBus-Huseyin-Enes-Erturk/blob/main/Simulations/ghost-charge-simulation/photos/with_attack_logs.png)
-
-🎥 **Simülasyon Videosu:**
-
-[Ghost Charge Simulation Video (MP4)](https://drive.google.com/file/d/1hkTqKggJ1MNDsxu1vBtI4l1rNTGYm6Uk/view?usp=drive_link)
-
----
-
----
-
-## 🧰 Kullanılan Teknolojiler / İstatistikler
-
-* 🐍 **Python** — %54.7: Simülasyonlar, veri analizi, anomali tespiti algoritmaları.
-* 🌐 **HTML / CSS** — %45.3: Raporlama ve sonuçların görselleştirilmesi.
-
----
-
-## 🚀 Başlarken (Getting Started)
-
-### 🔧 Gereksinimler
-
-* Python 3.8+ (veya projede belirtilen sürüm)
-* Sanal ortam oluşturulması önerilir (venv / conda)
-
-### ⚙️ Kurulum
+## Installation
 
 ```bash
-# Repoyu klonlayın
 git clone https://github.com/BSG-8/CanBus-Huseyin-Enes-Erturk.git
-cd CanBus-Huseyin-Enes-Erturk
-
-# (Opsiyonel) sanal ortam oluşturun
+cd CanBus-Huseyin-Enes-Erturk/Simulations/ghost-charge-simulation
 python -m venv venv
-source venv/bin/activate    # Linux / macOS
-# venv\Scripts\activate     # Windows
-
-# Gerekli paketleri yükleyin
-pip install -r requirements.txt
+# Windows: venv\Scripts\activate
+# Linux/macOS: source venv/bin/activate
+pip install fastapi uvicorn websockets ocpp
 ```
 
-### ▶️ Simülasyonu Çalıştırma (Örnek)
-
-Ghost Charge simülasyonunu çalıştırmak için:
+## Usage
 
 ```bash
-python Simulations/ghost-charge-simulation/main.py
+python app.py
 ```
 
-Konfigürasyon dosyası (`config.yaml`) üzerinden parametreleri (ör. paket gönderim hızı, hedef CAN ID'ler, log düzeyi) değiştirebilirsiniz.
+Open `http://127.0.0.1:8000` in your browser, start the simulation, and toggle attack mode to compare normal and manipulated meter readings.
 
----
+## Screenshots
 
-## 📊 Çıktılar ve Analiz
+| Normal Operation | Under Attack |
+| :---: | :---: |
+| ![Normal telemetry](Simulations/ghost-charge-simulation/photos/normal_graphic.png) | ![Attack telemetry](Simulations/ghost-charge-simulation/photos/with_attack_graphics.png) |
+| ![Normal logs](Simulations/ghost-charge-simulation/photos/normal_logs.png) | ![Attack logs](Simulations/ghost-charge-simulation/photos/with_attack_logs.png) |
 
-* Simülasyon çalıştırıldığında `Simulations/<senaryo>/outputs/` altında log dosyaları, CSV veriler, görseller ve kısa HTML raporları oluşturulur.
-* Anomali tespit sonuçları hem kural tabanlı hem de istatistiksel/model tabanlı yöntemlerle değerlendirilir.
+## Limitations
 
----
-
-## 👨‍💻 Katkıda Bulunanlar
-
-* **Hüseyin Enes Ertürk** — Geliştirici — BSG-8
-
----
-
----
-
-## ⚠️ İpuçları / Güvenlik Notları
-
-* CAN ağı üzerinde gerçek cihazlara karşı test yapmadan önce her zaman izniniz olduğundan emin olun. ⚡
-* Gerçek araç/cihaz ağlarına zarar verebilecek gönderimler yapmayın. 🚫
-* Sadece **simülasyon ortamlarında** (ör. softCAN, sanal ağ) testler gerçekleştirin. 🧪
+- Runs entirely in a local software simulation; it does not connect to physical CAN hardware or real EV charging stations.
+- Built for educational and defensive analysis purposes only.
